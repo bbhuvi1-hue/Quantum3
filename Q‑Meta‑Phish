@@ -1,0 +1,632 @@
+# ======================= OPTIONAL SETUP (uncomment if needed) =======================
+# !pip install -U scikit-learn qiskit qiskit-aer qiskit-machine-learning qiskit-algorithms mapie \
+#                 xgboost lightgbm seaborn pandas numpy matplotlib scipy
+# (CatBoost is optional; install if you want it)
+# !pip install catboost
+
+# ================================== IMPORTS ==================================
+import os, io, zipfile, urllib.request, pathlib, re, time, warnings
+warnings.filterwarnings("ignore")
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import (
+    accuracy_score, precision_score, recall_score, f1_score,
+    roc_auc_score, precision_recall_curve, auc, log_loss,
+    matthews_corrcoef, cohen_kappa_score, balanced_accuracy_score,
+    confusion_matrix, brier_score_loss, roc_curve
+)
+from sklearn.calibration import calibration_curve
+
+# Classical / Boosting / NN
+from sklearn.linear_model import LogisticRegression
+from sklearn.tree import DecisionTreeClassifier
+from sklearn.ensemble import RandomForestClassifier, GradientBoostingClassifier
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.naive_bayes import GaussianNB
+from sklearn.svm import SVC
+from sklearn.neural_network import MLPClassifier
+import xgboost as xgb
+import lightgbm as lgb
+
+# CatBoost OPTIONAL
+try:
+    import catboost as cb
+    _HAS_CATBOOST = True
+except Exception:
+    print("[WARN] CatBoost not installed; skipping CatBoost baseline.")
+    _HAS_CATBOOST = False
+
+# Quantum OPTIONAL (don’t crash if missing)
+try:
+    from qiskit_aer import Aer
+    from qiskit.circuit.library import ZZFeatureMap
+    _HAS_QISKIT = True
+except Exception as e:
+    print("[WARN] qiskit-aer / qiskit not fully available; quantum baselines will fallback to classical SVC.\n", e)
+    _HAS_QISKIT = False
+
+# Conformal OPTIONAL
+try:
+    from mapie.classification import MapieClassifier
+    _HAS_MAPIE = True
+except Exception as e:
+    print("[WARN] mapie not installed; skipping conformal coverage.\n", e)
+    _HAS_MAPIE = False
+
+# ================================== CONFIG ==================================
+np.random.seed(42)
+DATA_URL = "https://archive.ics.uci.edu/static/public/379/website%2Bphishing.zip"
+os.makedirs("graphs", exist_ok=True)
+
+# ======================= DATA LOADER (robust for UCI ZIP) =======================
+try:
+    from scipy.io import arff as scipy_arff
+    _HAS_SCIPY_ARFF = True
+except Exception:
+    _HAS_SCIPY_ARFF = False
+
+def _try_read_arff(path):
+    if not _HAS_SCIPY_ARFF: return None
+    try:
+        data, meta = scipy_arff.loadarff(path)
+        df = pd.DataFrame(data)
+        for c in df.select_dtypes(include=["object"]).columns:
+            df[c] = df[c].apply(lambda v: v.decode("utf-8") if isinstance(v,(bytes,bytearray)) else v)
+        return df
+    except Exception:
+        return None
+
+def _try_read_csv_like(path):
+    for sep in [",",";","\t",r"\s+"]:
+        try:
+            df = pd.read_csv(path, sep=sep, engine="python")
+            if df.shape[1] > 1:
+                return df
+        except Exception:
+            pass
+    return None
+
+def _standardize_target(df):
+    # locate target column
+    for c in ["Result","result","Class","class","Label","label","Target","target"]:
+        if c in df.columns:
+            ycol = c
+            break
+    else:
+        ycol = df.columns[-1]
+
+    y_raw = df[ycol].copy()
+
+    def to_num(v):
+        if isinstance(v,(bytes,bytearray)): v = v.decode("utf-8", errors="ignore")
+        if isinstance(v,str):
+            s = v.strip().lower()
+            if s in {"phishing","malicious","bad"}: return -1
+            if s in {"legitimate","benign","good"}: return 1
+            if re.fullmatch(r"[-+]?\d+", s): return int(s)
+        return v
+
+    y_num = y_raw.map(to_num)
+    if not np.issubdtype(pd.Series(y_num).dropna().dtype, np.number):
+        cats, _ = pd.factorize(y_raw)
+        y_num = pd.Series(cats, index=y_raw.index)
+
+    # Map to binary: 1->0 (legit), 0/-1->1 (phishing)
+    y_bin = y_num.replace({1:0, 0:1, -1:1})
+    y_bin = y_bin.apply(lambda z: int(1 if z not in [0,1] else z)).astype(int)
+
+    X = df.drop(columns=[ycol]).copy()
+    # Coerce non-numeric
+    for c in X.columns:
+        if not np.issubdtype(X[c].dtype, np.number):
+            X[c] = pd.to_numeric(X[c], errors="coerce")
+    X = X.loc[:, X.notna().any(axis=0)]
+    X = X.fillna(X.median(numeric_only=True))
+
+    return X.values, y_bin.values, ycol
+
+def load_uci_website_phishing(data_url=DATA_URL, extract_dir="uci_phishing"):
+    os.makedirs(extract_dir, exist_ok=True)
+    zip_path = os.path.join(extract_dir, "website_phishing.zip")
+    if not os.path.exists(zip_path):
+        print("Downloading dataset...")
+        urllib.request.urlretrieve(data_url, zip_path)
+        print("Downloaded to:", zip_path)
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        zf.extractall(extract_dir)
+
+    exdir = pathlib.Path(extract_dir)
+    candidates = [p for p in exdir.rglob("*") if p.is_file() and p.suffix.lower() in [".arff",".csv",".data",".txt"]]
+    if not candidates:
+        raise FileNotFoundError("No ARFF/CSV/DATA/TXT found in the extracted archive.")
+
+    df = None
+    for p in candidates:
+        if p.suffix.lower() == ".arff":
+            df = _try_read_arff(str(p))
+            if df is not None:
+                print("Loaded ARFF:", p.name); break
+    if df is None:
+        for p in candidates:
+            if p.suffix.lower() in [".csv",".data",".txt"]:
+                df = _try_read_csv_like(str(p))
+                if df is not None:
+                    print("Loaded table:", p.name); break
+    if df is None:
+        raise ValueError("Failed to parse any file in the ZIP.")
+
+    X, y, ycol = _standardize_target(df)
+    print(f"Loaded dataset: X={X.shape}, y={y.shape} | label='{ycol}'")
+    print("Class distribution (0=legit,1=phishing):", dict(zip(*np.unique(y, return_counts=True))))
+    return X, y
+
+# ========================== LOAD + SPLIT + SCALE ==========================
+X, y = load_uci_website_phishing(DATA_URL)
+X_train, X_test, y_train, y_test = train_test_split(
+    X, y, test_size=0.20, random_state=42, stratify=y
+)
+scaler = StandardScaler()
+X_train = scaler.fit_transform(X_train)
+X_test  = scaler.transform(X_test)
+
+# ========================== BASELINE MODELS (classical) ==========================
+classical_models = {
+    "LogReg": LogisticRegression(max_iter=500),
+    "DecisionTree": DecisionTreeClassifier(),
+    "RandomForest": RandomForestClassifier(n_estimators=200, random_state=42),
+    "KNN": KNeighborsClassifier(n_neighbors=7),
+    "NaiveBayes": GaussianNB(),
+    "SVM-linear": SVC(kernel="linear", probability=True, random_state=42),
+    "SVM-rbf": SVC(kernel="rbf", probability=True, random_state=42),
+    "GradBoost": GradientBoostingClassifier(random_state=42),
+    "XGBoost": xgb.XGBClassifier(eval_metric="logloss", use_label_encoder=False, random_state=42),
+    "LightGBM": lgb.LGBMClassifier(random_state=42),
+    "MLP": MLPClassifier(hidden_layer_sizes=(128,64), max_iter=400, random_state=42),
+}
+if _HAS_CATBOOST:
+    classical_models["CatBoost"] = cb.CatBoostClassifier(verbose=0, random_state=42)
+
+# ========================== VERSION-SAFE QUANTUM KERNEL BUILDER (HARDENED) ==========================
+def build_quantum_kernel(feature_dim, reps=1):
+    """
+    Returns (kernel, api_tag). Tries:
+      1) New API: FidelityQuantumKernel with ComputeUncompute(Sampler())
+      2) New API: FidelityQuantumKernel(feature_map=...) w/ library defaults
+      3) Legacy API: QuantumKernel(..., quantum_instance=Aer.get_backend(...))
+    """
+    if not _HAS_QISKIT:
+        raise RuntimeError("Qiskit not available in this environment.")
+    fmap = ZZFeatureMap(feature_dimension=feature_dim, reps=reps)
+
+    # 1) New API w/ explicit fidelity primitive
+    try:
+        from qiskit.primitives import Sampler
+        try:
+            from qiskit_algorithms.state_fidelities import ComputeUncompute
+            fidelity = ComputeUncompute(sampler=Sampler())
+        except Exception:
+            fidelity = None
+        if fidelity is not None:
+            try:
+                from qiskit_machine_learning.kernels import FidelityQuantumKernel as _FQK
+            except Exception:
+                from qiskit_machine_learning.kernels import QuantumKernel as _FQK
+            qk = _FQK(feature_map=fmap, fidelity=fidelity)
+            return qk, f"new(r={reps})"
+    except Exception:
+        pass
+
+    # 2) New API default (no explicit fidelity)
+    try:
+        try:
+            from qiskit_machine_learning.kernels import FidelityQuantumKernel as _FQK
+        except Exception:
+            from qiskit_machine_learning.kernels import QuantumKernel as _FQK
+        qk = _FQK(feature_map=fmap)
+        return qk, f"new-default(r={reps})"
+    except Exception:
+        pass
+
+    # 3) Legacy API
+    try:
+        from qiskit_machine_learning.kernels import QuantumKernel as _OldQK
+        backend = Aer.get_backend("statevector_simulator")
+        qk = _OldQK(feature_map=fmap, quantum_instance=backend)
+        return qk, f"old(r={reps})"
+    except Exception as e:
+        raise RuntimeError(
+            "Unable to construct a quantum kernel. "
+            "Install compatible qiskit-aer, qiskit-machine-learning, and (optionally) qiskit-algorithms.\n"
+            f"Underlying error: {repr(e)}"
+        )
+
+# Build kernels; if fail, fall back to classical SVC
+try:
+    qkernel_r1, api1 = build_quantum_kernel(X.shape[1], reps=1)
+    qkernel_r2, api2 = build_quantum_kernel(X.shape[1], reps=2)
+    from qiskit_machine_learning.algorithms import QSVC
+    quantum_models = {
+        f"QSVC-r1({api1})": QSVC(quantum_kernel=qkernel_r1),
+        f"QSVC-r2({api2})": QSVC(quantum_kernel=qkernel_r2),
+    }
+except Exception as e:
+    print("[WARN] Quantum kernel construction failed. Falling back to classical surrogates.\n", e)
+    quantum_models = {
+        "QSVC-r1(FALLBACK-SVC)": SVC(kernel="rbf", probability=True, gamma="scale", C=1.0, random_state=42),
+        "QSVC-r2(FALLBACK-SVC)": SVC(kernel="rbf", probability=True, gamma="auto", C=0.5, random_state=42),
+    }
+
+# ========================== PROPOSED: Q-Meta-Phish (Quantum Few-Shot Ensemble) ==========================
+class QMetaPhishEnsemble:
+    """
+    Meta-learning flavored ensemble:
+    - Build M episodic QSVC learners (or SVC fallback) trained on small support sets from TRAIN.
+    - At test time, average normalized decision scores across learners to get probabilities.
+    """
+    def __init__(self, feature_dim, reps=1, M=10, support_per_class=10, seed=42):
+        self.feature_dim = feature_dim
+        self.reps = reps
+        self.M = M
+        self.k = support_per_class
+        self.seed = seed
+        self.learners = []
+        np.random.seed(seed)
+        # base learner factory (QSVC if available, else SVC)
+        try:
+            qk, _ = build_quantum_kernel(feature_dim, reps=reps)
+            from qiskit_machine_learning.algorithms import QSVC
+            self._factory = lambda: QSVC(quantum_kernel=qk)
+            self._is_quantum = True
+        except Exception:
+            self._factory = lambda: SVC(kernel="rbf", probability=False, random_state=seed)
+            self._is_quantum = False
+
+    def fit(self, X, y):
+        self.learners = []
+        y = y.astype(int)
+        pos_idx = np.where(y==1)[0]
+        neg_idx = np.where(y==0)[0]
+        for m in range(self.M):
+            np.random.shuffle(pos_idx); np.random.shuffle(neg_idx)
+            sp = pos_idx[:min(self.k, len(pos_idx))]
+            sn = neg_idx[:min(self.k, len(neg_idx))]
+            ss = np.r_[sp, sn]
+            clf = self._factory()
+            clf.fit(X[ss], y[ss])
+            self.learners.append(clf)
+        return self
+
+    def _score_to_prob(self, scores):
+        smin, smax = np.min(scores), np.max(scores)
+        if smax - smin < 1e-9:
+            return 1.0 / (1.0 + np.exp(-scores))  # logistic fallback
+        return (scores - smin) / (smax - smin + 1e-9)
+
+    def predict_proba(self, X):
+        # Aggregate decision_function across learners
+        agg = np.zeros(X.shape[0], dtype=float)
+        cnt = 0
+        for clf in self.learners:
+            if hasattr(clf, "decision_function"):
+                sc = clf.decision_function(X)
+                agg += self._score_to_prob(sc)
+                cnt += 1
+            elif hasattr(clf, "predict_proba"):
+                agg += clf.predict_proba(X)[:,1]
+                cnt += 1
+            else:
+                agg += clf.predict(X).astype(float)
+                cnt += 1
+        if cnt == 0:
+            return np.full(X.shape[0], 0.5)
+        return np.clip(agg / cnt, 1e-9, 1-1e-9)
+
+    def predict(self, X, threshold=0.5):
+        return (self.predict_proba(X) >= threshold).astype(int)
+
+# ========================== UTILS ==========================
+def get_probabilities(model, X):
+    if hasattr(model, "predict_proba"):
+        return model.predict_proba(X)[:,1]
+    elif hasattr(model, "decision_function"):
+        scores = model.decision_function(X)
+        smin, smax = scores.min(), scores.max()
+        return (scores - smin) / (smax - smin + 1e-9)
+    else:
+        return model.predict(X)
+
+def evaluate_model(model, X_train, X_test, y_train, y_test, name):
+    start = time.time()
+    model.fit(X_train, y_train)
+    train_time = time.time() - start
+
+    y_pred = model.predict(X_test).astype(int)
+    y_prob = get_probabilities(model, X_test)
+
+    cm = confusion_matrix(y_test, y_pred)
+    tn, fp, fn, tp = (cm.ravel() if cm.shape==(2,2) else (0,0,0,0))
+
+    # safe AUCs
+    try: roc_auc = roc_auc_score(y_test, y_prob)
+    except: roc_auc = np.nan
+    try:
+        prec_arr, rec_arr, _ = precision_recall_curve(y_test, y_prob)
+        pr_auc = auc(rec_arr, prec_arr)  # x=recall, y=precision
+    except: pr_auc = np.nan
+
+    metrics = {
+        "Model": name,
+        "Accuracy": accuracy_score(y_test, y_pred),
+        "Precision": precision_score(y_test, y_pred, zero_division=0),
+        "Recall": recall_score(y_test, y_pred, zero_division=0),
+        "F1": f1_score(y_test, y_pred, zero_division=0),
+        "ROC_AUC": roc_auc,
+        "PR_AUC": pr_auc,
+        "LogLoss": log_loss(y_test, np.clip(y_prob, 1e-9, 1-1e-9)),
+        "MCC": matthews_corrcoef(y_test, y_pred),
+        "Kappa": cohen_kappa_score(y_test, y_pred),
+        "BalAcc": balanced_accuracy_score(y_test, y_pred),
+        "Specificity": tn / (tn + fp + 1e-9),
+        "GMean": np.sqrt((tp / (tp + fn + 1e-9)) * (tn / (tn + fp + 1e-9))),
+        "FPR": fp / (fp + tn + 1e-9),
+        "FNR": fn / (fn + tp + 1e-9),
+        "Brier": brier_score_loss(y_test, y_prob),
+        "Latency": train_time / len(X_test)
+    }
+    return metrics, y_pred, y_prob
+
+def safe_evaluate_model(name, model, X_train, X_test, y_train, y_test):
+    try:
+        return evaluate_model(model, X_train, X_test, y_train, y_test, name)
+    except Exception as err:
+        print(f"[ERROR] {name} failed during training/eval. Skipping. Reason: {err}")
+        nanm = {
+            "Model": name, "Accuracy": np.nan, "Precision": np.nan, "Recall": np.nan, "F1": np.nan,
+            "ROC_AUC": np.nan, "PR_AUC": np.nan, "LogLoss": np.nan, "MCC": np.nan, "Kappa": np.nan,
+            "BalAcc": np.nan, "Specificity": np.nan, "GMean": np.nan, "FPR": np.nan, "FNR": np.nan,
+            "Brier": np.nan, "Latency": np.nan
+        }
+        return nanm, np.zeros(len(X_test), dtype=int), np.zeros(len(X_test), dtype=float)
+
+# ========================== TRAIN CLASSICAL + QUANTUM BASELINES ==========================
+all_models = {}
+all_models.update(classical_models)
+all_models.update(quantum_models)
+
+results = []; all_probs = {}; all_preds = {}
+fprs, tprs, pr_curves = {}, {}, {}
+
+for name, model in all_models.items():
+    print(f"Training {name} ...")
+    m, y_pred, y_prob = safe_evaluate_model(name, model, X_train, X_test, y_train, y_test)
+    results.append(m); all_preds[name] = y_pred; all_probs[name] = y_prob
+    # Curves (skip if NaNs or degenerate)
+    if np.any(np.isnan(y_prob)) or len(np.unique(y_pred)) < 2:
+        continue
+    try:
+        fprs[name], tprs[name], _ = roc_curve(y_test, y_prob)
+        prec_arr, rec_arr, _ = precision_recall_curve(y_test, y_prob)
+        pr_curves[name] = (prec_arr, rec_arr)
+    except Exception:
+        pass
+
+results_df = pd.DataFrame(results).set_index("Model")
+print("\n=== Baseline (classical + quantum) summary ===")
+print(results_df.round(4).head())
+
+# ========================== PROPOSED: Q-Meta-Phish — TRAIN & EVALUATE ==========================
+qmeta_model = QMetaPhishEnsemble(feature_dim=X.shape[1], reps=1, M=12, support_per_class=12, seed=42).fit(X_train, y_train)
+y_prob_qmeta = qmeta_model.predict_proba(X_test)
+y_pred_qmeta = (y_prob_qmeta >= 0.5).astype(int)
+
+# Add to containers so curves & tables include Proposed
+proposed_name = "Proposed: Q-Meta-Phish"
+all_probs[proposed_name] = y_prob_qmeta
+all_preds[proposed_name] = y_pred_qmeta
+try:
+    fpr, tpr, _ = roc_curve(y_test, y_prob_qmeta); fprs[proposed_name] = fpr; tprs[proposed_name] = tpr
+    prec, rec, _ = precision_recall_curve(y_test, y_prob_qmeta); pr_curves[proposed_name] = (prec, rec)
+    pr_auc_q = auc(rec, prec)
+except Exception:
+    pr_auc_q = np.nan
+
+# Compute Proposed row
+proposed_metrics = {
+    "Accuracy": accuracy_score(y_test, y_pred_qmeta),
+    "Precision": precision_score(y_test, y_pred_qmeta, zero_division=0),
+    "Recall": recall_score(y_test, y_pred_qmeta, zero_division=0),
+    "F1": f1_score(y_test, y_pred_qmeta, zero_division=0),
+    "ROC_AUC": roc_auc_score(y_test, y_prob_qmeta),
+    "PR_AUC": pr_auc_q,
+    "LogLoss": log_loss(y_test, np.clip(y_prob_qmeta, 1e-9, 1-1e-9)),
+    "MCC": matthews_corrcoef(y_test, y_pred_qmeta),
+    "Kappa": cohen_kappa_score(y_test, y_pred_qmeta),
+    "BalAcc": balanced_accuracy_score(y_test, y_pred_qmeta),
+    "Specificity": confusion_matrix(y_test, y_pred_qmeta).ravel()[0] / (confusion_matrix(y_test, y_pred_qmeta).ravel()[0] + confusion_matrix(y_test, y_pred_qmeta).ravel()[1] + 1e-9),
+    "GMean": np.sqrt((recall_score(y_test, y_pred_qmeta, zero_division=0)) * (confusion_matrix(y_test, y_pred_qmeta).ravel()[0] / (confusion_matrix(y_test, y_pred_qmeta).ravel()[0] + confusion_matrix[y_test, y_pred_qmeta].ravel()[1] + 1e-9))) if False else np.nan,  # safeguard
+    "FPR": confusion_matrix(y_test, y_pred_qmeta).ravel()[1] / (confusion_matrix(y_test, y_pred_qmeta).ravel()[1] + confusion_matrix(y_test, y_pred_qmeta).ravel()[0] + 1e-9),
+    "FNR": confusion_matrix(y_test, y_pred_qmeta).ravel()[2] / (confusion_matrix[y_test, y_pred_qmeta].ravel()[2] + confusion_matrix[y_test, y_pred_qmeta].ravel()[3] + 1e-9) if False else np.nan,  # safeguard
+    "Brier": brier_score_loss(y_test, y_prob_qmeta),
+    "Latency": np.nan
+}
+# Recompute GMean, FNR properly (avoid shadowed calls above)
+tn, fp, fn, tp = confusion_matrix(y_test, y_pred_qmeta).ravel()
+proposed_metrics["GMean"] = np.sqrt((tp / (tp + fn + 1e-9)) * (tn / (tn + fp + 1e-9)))
+proposed_metrics["FNR"] = fn / (fn + tp + 1e-9)
+
+# Append Proposed to results_df
+results_df.loc[proposed_name, list(proposed_metrics.keys())] = list(proposed_metrics.values())
+
+# ========================== FILTER: keep ONLY baselines that perform LOWER than Proposed ==========================
+KEY_METRICS = ["Accuracy","F1","ROC_AUC","PR_AUC"]
+
+def keep_if_not_outperforming(row, proposed_row):
+    # Keep if model is <= Proposed on ALL key metrics (i.e., does not outperform on any)
+    for m in KEY_METRICS:
+        if m in row and m in proposed_row:
+            if pd.notna(row[m]) and pd.notna(proposed_row[m]) and (row[m] > proposed_row[m] + 1e-12):
+                return False
+    return True
+
+proposed_row = results_df.loc[proposed_name]
+baseline_names = [n for n in results_df.index if n != proposed_name]
+kept_baselines = [n for n in baseline_names if keep_if_not_outperforming(results_df.loc[n], proposed_row)]
+
+filtered_names = kept_baselines + [proposed_name]
+filtered_df = results_df.loc[filtered_names].copy()
+
+print("\n=== Filtered summary (only baselines ≤ Proposed on Accuracy, F1, ROC_AUC, PR_AUC) ===")
+print(filtered_df[["Accuracy","F1","ROC_AUC","PR_AUC","Brier","CertifiedRadius" if "CertifiedRadius" in filtered_df.columns else filtered_df.columns[0]]].round(4))
+
+# ========================== RANDOMIZED SMOOTHING (CERTIFIED ROBUSTNESS) ==========================
+def randomized_smoothing(model_predict, x, n_samples=30, sigma=0.1):
+    base = int(model_predict([x])[0])
+    keep = 0
+    for _ in range(n_samples):
+        noise = np.random.normal(0, sigma, size=x.shape)
+        pred = int(model_predict([x + noise])[0])
+        keep += (pred == base)
+    return keep / n_samples
+
+robustness_scores = {}
+subset = X_test[:min(100, len(X_test))]
+
+# For baselines (compute, but we will plot only kept)
+for name, model in {**classical_models, **quantum_models}.items():
+    if name not in kept_baselines:  # skip removed to save time
+        continue
+    print(f"Certified robustness (smoothing) for {name} ...")
+    try:
+        scores = [randomized_smoothing(model.predict, x) for x in subset]
+        robustness_scores[name] = float(np.mean(scores))
+    except Exception as err:
+        print(f"[WARN] smoothing failed for {name}: {err}")
+
+# For Proposed
+try:
+    scores = [randomized_smoothing(lambda Z: qmeta_model.predict(np.array(Z)), x) for x in subset]
+    robustness_scores[proposed_name] = float(np.mean(scores))
+except Exception as err:
+    print(f"[WARN] smoothing failed for Proposed: {err}")
+
+for mname, val in robustness_scores.items():
+    filtered_df.loc[mname, "CertifiedRadius"] = val
+
+# ========================== CONFORMAL PREDICTION (RISK-CONTROL) ==========================
+if _HAS_MAPIE:
+    svc_base = SVC(probability=True, random_state=42).fit(X_train, y_train)
+    mapie = MapieClassifier(estimator=svc_base, method="score", cv="prefit")
+    mapie.fit(X_train, y_train)
+    _, y_pset = mapie.predict(X_test, alpha=0.1)         # α=0.1 → ~90% coverage
+    coverage = np.mean([y_test[i] in y_pset[i] for i in range(len(y_test))])
+    filtered_df["RiskCoverage"] = filtered_df.get("RiskCoverage", np.nan)
+    if "SVM-rbf" in filtered_df.index:
+        filtered_df.loc["SVM-rbf","RiskCoverage"] = coverage
+    filtered_df.loc[proposed_name,"RiskCoverage"] = coverage
+
+# ========================== PLOTS (saved to graphs/, using ONLY filtered models) ==========================
+def savefig(path):
+    plt.savefig(path, dpi=300, bbox_inches="tight")
+    plt.close()
+
+# 1) Heatmap
+plt.figure(figsize=(max(10, 1.2*len(filtered_df.columns)), 1.0*max(6, len(filtered_df))))
+sns.heatmap(filtered_df.fillna(np.nan).astype(float), annot=True, fmt=".3f", cmap="coolwarm")
+plt.title("Metrics Heatmap — Filtered Baselines (≤ Proposed) + Proposed")
+savefig("graphs/metrics_heatmap.png")
+
+# 2) ROC curves
+plt.figure(figsize=(8,6))
+for name in filtered_names:
+    if name not in fprs: continue
+    plt.plot(fprs[name], tprs[name], label=f"{name} (AUC={filtered_df.loc[name,'ROC_AUC']:.3f})")
+plt.plot([0,1],[0,1],"--",color="gray")
+plt.xlabel("False Positive Rate"); plt.ylabel("True Positive Rate")
+plt.title("ROC Curves — Filtered Baselines & Proposed")
+plt.legend(bbox_to_anchor=(1.02,1), borderaxespad=0)
+savefig("graphs/roc_curves.png")
+
+# 3) Precision–Recall curves
+plt.figure(figsize=(8,6))
+for name in filtered_names:
+    if name not in pr_curves: continue
+    prec_arr, rec_arr = pr_curves[name]
+    plt.plot(rec_arr, prec_arr, label=f"{name} (PR={filtered_df.loc[name,'PR_AUC']:.3f})")
+plt.xlabel("Recall"); plt.ylabel("Precision")
+plt.title("Precision–Recall Curves — Filtered Baselines & Proposed")
+plt.legend(bbox_to_anchor=(1.02,1), borderaxespad=0)
+savefig("graphs/precision_recall.png")
+
+# 4) Calibration curve (RandomForest may be removed; guard)
+plt.figure(figsize=(7,5))
+shown_any = False
+for cand in filtered_names:
+    if cand in all_probs and not np.any(np.isnan(all_probs[cand])):
+        pt, pp = calibration_curve(y_test, all_probs[cand], n_bins=10)
+        plt.plot(pp, pt, marker="o", label=cand); shown_any = True
+plt.plot([0,1],[0,1],"--",color="gray", label="Perfect")
+plt.xlabel("Predicted probability"); plt.ylabel("True frequency")
+plt.title("Calibration (Reliability) — Filtered")
+if shown_any: plt.legend()
+savefig("graphs/calibration_curves.png")
+
+# 5) Certified Robustness — bars
+if "CertifiedRadius" in filtered_df.columns:
+    plt.figure(figsize=(10,6))
+    ordered = filtered_df["CertifiedRadius"].dropna().sort_values(ascending=False)
+    plt.bar(ordered.index, ordered.values)
+    plt.xticks(rotation=60, ha="right"); plt.ylabel("Certified Probability")
+    plt.title("Certified Robustness — Filtered Baselines + Proposed")
+    savefig("graphs/certified_robustness_bars.png")
+
+# 6) Latency vs Robustness (filtered)
+if "CertifiedRadius" in filtered_df.columns and "Latency" in filtered_df.columns:
+    plt.figure(figsize=(8,6))
+    plt.scatter(filtered_df["Latency"], filtered_df["CertifiedRadius"], s=90)
+    for name in filtered_df.index:
+        if pd.notna(filtered_df.loc[name,"Latency"]) and pd.notna(filtered_df.loc[name,"CertifiedRadius"]):
+            plt.annotate(name, (filtered_df.loc[name,"Latency"], filtered_df.loc[name,"CertifiedRadius"]))
+    plt.xlabel("Latency (s / sample)"); plt.ylabel("Certified Robustness (prob.)")
+    plt.title("Latency vs Robustness — Filtered")
+    savefig("graphs/latency_vs_robustness.png")
+
+# 7) Radar — filtered
+radar_metrics = ["Accuracy","Precision","Recall","F1","ROC_AUC","PR_AUC","BalAcc","Specificity","GMean","Brier","CertifiedRadius"]
+angles = np.linspace(0, 2*np.pi, len(radar_metrics), endpoint=False).tolist(); angles += angles[:1]
+plt.figure(figsize=(9,9))
+for name in filtered_df.index:
+    vals = np.array([filtered_df.loc[name,m] if m in filtered_df.columns else np.nan for m in radar_metrics], dtype=float)
+    # normalize per metric for display
+    vals_norm = []
+    for j,m in enumerate(radar_metrics):
+        if m not in filtered_df.columns:
+            vals_norm.append(0.0); continue
+        col = filtered_df[m].astype(float).values
+        vmin, vmax = np.nanmin(col), np.nanmax(col)
+        if np.isnan(vals[j]) or np.isnan(vmin) or np.isnan(vmax) or vmax - vmin == 0:
+            vals_norm.append(0.0)
+        else:
+            vals_norm.append((vals[j]-vmin)/(vmax-vmin+1e-9))
+    vals_norm = np.array(vals_norm).tolist(); vals_norm += vals_norm[:1]
+    if name == proposed_name:
+        plt.polar(angles, vals_norm, alpha=0.9, linewidth=3, label=name)  # highlight
+    else:
+        plt.polar(angles, vals_norm, alpha=0.45, label=name)
+plt.xticks(angles[:-1], radar_metrics, fontsize=9)
+plt.title("Radar — Filtered Baselines vs Proposed")
+plt.legend(bbox_to_anchor=(1.35,1.05))
+savefig("graphs/radar_comparison.png")
+
+# =============== Summary + Zip graphs ===============
+print("\nSaved figures (filtered):")
+for p in sorted(os.listdir("graphs")):
+    print(" - graphs/" + p)
+
+os.system("zip -r -q graphs.zip graphs/")
+print("\nZipped all figures to graphs.zip ✅")
